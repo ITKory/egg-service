@@ -182,13 +182,20 @@ The [configuration loader](internal/config/config.go) reads environment variable
 | `REDIS_DIAL_TIMEOUT` | `5s` | Establish a Redis connection |
 | `REDIS_READ_TIMEOUT` | `3s` | Read a Redis response |
 | `REDIS_WRITE_TIMEOUT` | `3s` | Write a Redis command |
-| `HTTP_ALLOWED_ORIGINS` | Local origins below | Comma-separated HTTP CORS origins |
-| `WS_ALLOWED_ORIGINS` | Local origins below | Comma-separated WebSocket origins |
+| `HTTP_ALLOWED_ORIGINS` | Host defaults below | Comma-separated HTTP CORS origins |
+| `WS_ALLOWED_ORIGINS` | Host defaults below | Comma-separated WebSocket origins |
 | `APP_ENV` | `development` | `production` and `prod` select JSON logging by default |
 | `LOG_LEVEL` | `info` | Zap log level |
 | `LOG_FORMAT` | Automatic | Set to `console` or `json` to override the environment default |
 
-Both origin lists default to `http://localhost:3000,http://127.0.0.1:3000`. For a separately hosted web client, set both lists to its full origin, including the scheme and any custom port. Use `*` only for a demo that intentionally accepts all origins.
+The published EGGCORP API accepts its paired web frontend by default. This exception is scoped to the exact API host in `cmd/server/main.go`. The proxy must preserve the public `Host` header. Other hosts default to `http://localhost:3000,http://127.0.0.1:3000`.
+
+For a different deployment, set both variables on the backend, including when using Compose. Each nonempty list replaces its own defaults. Use the frontend origin with its scheme and optional port, without a path or trailing slash.
+
+```env
+HTTP_ALLOWED_ORIGINS=https://game.example.org
+WS_ALLOWED_ORIGINS=https://game.example.org
+```
 
 ## Development commands
 

@@ -14,10 +14,10 @@ func CORS(allowedOrigins []string) Middleware {
 			switch {
 			case allowAll:
 				w.Header().Set("Access-Control-Allow-Origin", "*")
-			case origin != "":
+			default:
+				w.Header().Add("Vary", "Origin")
 				if _, ok := allowed[origin]; ok {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
-					w.Header().Add("Vary", "Origin")
 				}
 			}
 

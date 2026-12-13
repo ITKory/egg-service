@@ -15,11 +15,6 @@ const (
 	defaultMaxHeaderBytes = 64 << 10
 )
 
-var defaultBrowserOrigins = []string{
-	"http://localhost:3000",
-	"http://127.0.0.1:3000",
-}
-
 type Config struct {
 	Log       LogConfig
 	Server    ServerConfig
@@ -194,11 +189,11 @@ func Load() (Config, error) {
 			WriteTimeout:   redisWriteTimeout,
 		},
 		HTTP: HTTPConfig{
-			AllowedOrigins:     csvEnv("HTTP_ALLOWED_ORIGINS", defaultBrowserOrigins),
+			AllowedOrigins:     csvEnv("HTTP_ALLOWED_ORIGINS"),
 			HealthCheckTimeout: healthCheckTimeout,
 		},
 		WebSocket: WebSocketConfig{
-			AllowedOrigins: csvEnv("WS_ALLOWED_ORIGINS", defaultBrowserOrigins),
+			AllowedOrigins: csvEnv("WS_ALLOWED_ORIGINS"),
 		},
 	}, nil
 }
@@ -293,10 +288,10 @@ func intEnv(key string, fallback int) (int, error) {
 	return parsed, nil
 }
 
-func csvEnv(key string, fallback []string) []string {
+func csvEnv(key string) []string {
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return append([]string(nil), fallback...)
+		return nil
 	}
 
 	parts := strings.Split(value, ",")

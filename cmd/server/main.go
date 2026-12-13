@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -189,34 +190,52 @@ func buildHTTPHandler(
 	readiness api.ReadinessCheck,
 	logger *zap.Logger,
 ) http.Handler {
-	mux := http.NewServeMux()
-
 	apiHandlers := api.NewHandlers(
 		gameService,
 		eventEngine,
 		hub,
 		logger.Named("api"),
 	)
-	apiHandlers.RegisterRoutes(mux)
-
 	healthHandler := api.NewHealthHandler(
 		readiness,
 		appConfig.HTTP.HealthCheckTimeout,
 	)
-	healthHandler.RegisterRoutes(mux)
 
-	mux.Handle(
-		"GET /ws",
-		ws.Handler(hub, ws.HandlerConfig{
-			AllowedOrigins: appConfig.WebSocket.AllowedOrigins,
-		}),
-	)
+	routes := func(defaults []string) http.Handler {
+		httpOrigins := appConfig.HTTP.AllowedOrigins
+		if httpOrigins == nil {
+			httpOrigins = defaults
+		}
+		wsOrigins := appConfig.WebSocket.AllowedOrigins
+		if wsOrigins == nil {
+			wsOrigins = defaults
+		}
+
+		mux := http.NewServeMux()
+		apiHandlers.RegisterRoutes(mux)
+		healthHandler.RegisterRoutes(mux)
+		mux.Handle("GET /ws", ws.Handler(hub, ws.HandlerConfig{AllowedOrigins: wsOrigins}))
+		return middleware.CORS(httpOrigins)(mux)
+	}
+
+	// Trust the published frontend only on its own API host. An explicit
+	// origin list replaces the corresponding default on either host.
+	const demoAPI = "fxqp9ejzpxp0l6zld2wc5xpe.95.79.101.227.sslip.io"
+	const demoUI = "http://l8s0w4sgc0kckows848w4co4.95.79.101.227.sslip.io"
+	standard := routes([]string{"http://localhost:3000", "http://127.0.0.1:3000"})
+	demo := routes([]string{demoUI})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(strings.TrimSuffix(r.Host, ":80"), demoAPI) {
+			demo.ServeHTTP(w, r)
+			return
+		}
+		standard.ServeHTTP(w, r)
+	})
 
 	return middleware.Chain(
-		mux,
+		handler,
 		middleware.RequestID(),
 		middleware.RequestLogger(logger.Named("http")),
-		middleware.CORS(appConfig.HTTP.AllowedOrigins),
 		middleware.Recovery(logger.Named("http")),
 	)
 }

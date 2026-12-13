@@ -29,6 +29,8 @@ services:
       - "48080:8080"
     environment:
       REDIS_ADDR: redis:6379
+      HTTP_ALLOWED_ORIGINS: "${HTTP_ALLOWED_ORIGINS:-}"
+      WS_ALLOWED_ORIGINS: "${WS_ALLOWED_ORIGINS:-}"
     depends_on:
       redis:
         condition: service_healthy
