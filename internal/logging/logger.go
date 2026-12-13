@@ -2,83 +2,76 @@ package logging
 
 import (
 	"fmt"
-	"os"
 	"strings"
+
+	"chaos-egg/internal/config"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
-type ErrorLevel string
-
-const (
-	ErrorLevelExpected    ErrorLevel = "expected"
-	ErrorLevelRecoverable ErrorLevel = "recoverable"
-	ErrorLevelCritical    ErrorLevel = "critical"
-	ErrorLevelFatal       ErrorLevel = "fatal"
-)
-
-type Config struct {
-	Environment string
-	Format      string
-	Level       string
-}
-
-func FromEnv() Config {
-	return Config{
-		Environment: envOrDefault("APP_ENV", "development"),
-		Format:      strings.TrimSpace(os.Getenv("LOG_FORMAT")),
-		Level:       envOrDefault("LOG_LEVEL", "info"),
-	}
-}
-
-func New(config Config) (*zap.Logger, error) {
-	level, err := parseLevel(config.Level)
+func New(logConfig config.LogConfig) (*zap.Logger, error) {
+	level, err := parseLevel(logConfig.Level)
 	if err != nil {
 		return nil, err
 	}
 
-	production := strings.EqualFold(config.Environment, "production") || strings.EqualFold(config.Environment, "prod")
+	production := strings.EqualFold(logConfig.Environment, "production") ||
+		strings.EqualFold(logConfig.Environment, "prod")
 	zapConfig := zap.NewDevelopmentConfig()
-	if production || strings.EqualFold(config.Format, "json") {
+	if production || strings.EqualFold(logConfig.Format, "json") {
 		zapConfig = zap.NewProductionConfig()
 	}
 
+	format, err := normalizeFormat(logConfig.Format, production)
+	if err != nil {
+		return nil, err
+	}
+
 	zapConfig.Level = zap.NewAtomicLevelAt(level)
-	zapConfig.Encoding = normalizeFormat(config.Format, production)
+	zapConfig.Encoding = format
 	zapConfig.EncoderConfig.TimeKey = "ts"
 	zapConfig.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 
-	return zapConfig.Build(
-		zap.AddCaller(),
-		zap.AddStacktrace(zapcore.ErrorLevel),
-	)
+	return zapConfig.Build(zap.AddStacktrace(zapcore.ErrorLevel))
 }
 
-func Error(err error) zap.Field {
-	return zap.Error(err)
+type GameLogger struct {
+	logger *zap.Logger
 }
 
-func ErrorLevelField(level ErrorLevel) zap.Field {
-	return zap.String("error_level", string(level))
-}
-
-func envOrDefault(key, fallback string) string {
-	value := strings.TrimSpace(os.Getenv(key))
-	if value == "" {
-		return fallback
+func ForGame(logger *zap.Logger) GameLogger {
+	if logger == nil {
+		logger = zap.NewNop()
 	}
-	return value
+	return GameLogger{
+		logger: logger.WithOptions(zap.AddCallerSkip(1)),
+	}
 }
 
-func normalizeFormat(format string, production bool) string {
-	if format == "" && production {
-		return "json"
+func (l GameLogger) Info(message string) {
+	l.logger.Info(message)
+}
+
+func (l GameLogger) Error(message string, err error) {
+	l.logger.Error(message, zap.Error(err))
+}
+
+func normalizeFormat(format string, production bool) (string, error) {
+	switch normalized := strings.ToLower(strings.TrimSpace(format)); normalized {
+	case "":
+		if production {
+			return "json", nil
+		}
+		return "console", nil
+	case "json", "console":
+		return normalized, nil
+	default:
+		return "", fmt.Errorf(
+			"unsupported log format %q (use json or console)",
+			format,
+		)
 	}
-	if strings.EqualFold(format, "json") {
-		return "json"
-	}
-	return "console"
 }
 
 func parseLevel(value string) (zapcore.Level, error) {

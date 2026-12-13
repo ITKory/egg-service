@@ -1,339 +1,246 @@
 package main
 
 import (
-	"chaos-egg/internal/api"
-	"chaos-egg/internal/game"
-	"chaos-egg/internal/logging"
-	"chaos-egg/internal/store"
-	"chaos-egg/internal/ws"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"chaos-egg/internal/api"
+	"chaos-egg/internal/config"
+	"chaos-egg/internal/game"
+	"chaos-egg/internal/logging"
+	"chaos-egg/internal/middleware"
+	"chaos-egg/internal/server"
+	"chaos-egg/internal/store"
+	"chaos-egg/internal/ws"
 
 	"go.uber.org/zap"
 )
 
+const commandQueueSize = 256
+
 func main() {
-	logger, err := logging.New(logging.FromEnv())
+	os.Exit(run())
+}
+
+func run() int {
+	appConfig, err := config.Load()
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "failed to configure logger: %v\n", err)
-		os.Exit(1)
+		_, _ = fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+		return 1
+	}
+
+	logger, err := logging.New(appConfig.Log)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "logger configuration error: %v\n", err)
+		return 1
 	}
 	defer func() {
 		_ = logger.Sync()
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	redisAddr := os.Getenv("REDIS_ADDR")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
-	}
-	redisClient, err := store.NewRedisClient(ctx, redisAddr, os.Getenv("REDIS_PASSWORD"), 0)
-	if err != nil {
-		logger.Fatal("failed to connect to redis",
-			logging.Error(err),
-			logging.ErrorLevelField(logging.ErrorLevelFatal),
-			zap.String("redis_addr", redisAddr),
-		)
-	}
-	defer redisClient.Close()
-
-	gameRepository := store.NewGameRepository(redisClient.Client())
-	state := game.NewState(gameRepository)
-
-	if err := state.Load(ctx); err != nil {
-		logger.Warn("failed to load state",
-			logging.Error(err),
-			logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-		)
-	}
-
-	engine := game.NewEngine(state, gameRepository)
-
-	eventCh := make(chan *ws.Message, 100)
-
-	hub := ws.NewHub(eventCh, logger.Named("ws"))
-	go hub.Run(ctx)
-	go runGameEngine(ctx, engine, state, gameRepository, hub, eventCh, logger.Named("engine"))
-
-	eventEngine := game.NewEventEngine(wsEventPublisher{hub: hub}, gameLogger{logger: logger.Named("events")})
-	go eventEngine.Run(ctx)
-
-	handlers := api.NewHandlers(state, eventEngine, gameRepository, engine, hub, logger.Named("api"))
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/api/state", handlers.GetState)
-	mux.HandleFunc("/api/leaderboard", handlers.GetLeaderboard)
-	mux.HandleFunc("/health", healthHandler)
-	mux.HandleFunc("/click", handlers.Click)
-	mux.HandleFunc("/ws", ws.Handler(hub, ws.HandlerConfig{
-		AllowedOrigins: websocketAllowedOrigins(),
-	}))
-
-	var handler http.Handler = mux
-
-	handler = api.CORSMiddleware(handler)
-	handler = api.Logger(handler, logger.Named("http"))
-
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
-
-	server := &http.Server{
-		Addr:    ":8080",
-		Handler: handler,
-	}
-
+	ctx, stopSignals := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stopSignals()
 	go func() {
-		logger.Info("server starting", zap.String("addr", server.Addr))
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Fatal("server listen failed",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelFatal),
-				zap.String("addr", server.Addr),
-			)
-		}
+		<-ctx.Done()
+		stopSignals()
 	}()
 
-	<-shutdown
-	logger.Info("server shutting down")
-
-	cancel()
-
-	if err := state.Save(context.Background()); err != nil {
-		logger.Error("failed to save state",
-			logging.Error(err),
-			logging.ErrorLevelField(logging.ErrorLevelCritical),
-		)
+	if err := runApplication(ctx, appConfig, logger); err != nil {
+		logger.Error("application stopped with an error", zap.Error(err))
+		return 1
 	}
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		logger.Error("server shutdown failed",
-			logging.Error(err),
-			logging.ErrorLevelField(logging.ErrorLevelCritical),
-		)
-	}
-
-	logger.Info("server stopped")
+	logger.Info("application stopped")
+	return 0
 }
 
-func websocketAllowedOrigins() []string {
-	raw := os.Getenv("WS_ALLOWED_ORIGINS")
-	if raw == "" {
+func runApplication(
+	ctx context.Context,
+	appConfig config.Config,
+	logger *zap.Logger,
+) error {
+	redisCtx, cancelRedisConnect := context.WithTimeout(
+		ctx,
+		appConfig.Redis.ConnectTimeout,
+	)
+	redisClient, err := store.NewRedisClient(redisCtx, store.RedisConfig{
+		Address:      appConfig.Redis.Address,
+		Password:     appConfig.Redis.Password,
+		Database:     appConfig.Redis.Database,
+		DialTimeout:  appConfig.Redis.DialTimeout,
+		ReadTimeout:  appConfig.Redis.ReadTimeout,
+		WriteTimeout: appConfig.Redis.WriteTimeout,
+	})
+	cancelRedisConnect()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("connect to Redis: %w", err)
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("Redis close failed", zap.Error(err))
+		}
+	}()
+	if ctx.Err() != nil {
 		return nil
 	}
 
-	parts := strings.Split(raw, ",")
-	origins := make([]string, 0, len(parts))
-	for _, part := range parts {
-		origin := strings.TrimSpace(part)
-		if origin != "" {
-			origins = append(origins, origin)
-		}
+	repository := store.NewGameRepository(
+		redisClient,
+		appConfig.Redis.KeyPrefix,
+	)
+	gameService, err := game.NewService(repository)
+	if err != nil {
+		return fmt.Errorf("create game service: %w", err)
 	}
-	return origins
-}
 
-type wsEventPublisher struct {
-	hub *ws.Hub
-}
+	commands := make(chan game.Command, commandQueueSize)
+	hub := ws.NewHub(commands, logger.Named("websocket"))
+	eventEngine := game.NewEventEngine(
+		hub,
+		logging.ForGame(logger.Named("events")),
+	)
+	realtimeProcessor := game.NewRealtimeProcessor(
+		gameService,
+		hub,
+		eventEngine,
+		logging.ForGame(logger.Named("realtime")),
+	)
 
-func (p wsEventPublisher) PublishEvent(notification game.EventNotification) error {
-	return p.hub.BroadcastJSON(ws.Message{
-		Type: ws.MessageType(notification.Type),
-		Data: ws.EventPayload{
-			Code:     string(notification.Code),
-			Name:     notification.Name,
-			Message:  notification.Message,
-			Duration: notification.DurationSeconds,
+	handler := buildHTTPHandler(
+		appConfig,
+		gameService,
+		eventEngine,
+		hub,
+		func(checkCtx context.Context) error {
+			return redisClient.Ping(checkCtx).Err()
 		},
+		logger,
+	)
+
+	httpServer, err := server.New(
+		server.Config{
+			Address:           appConfig.Server.Address,
+			ReadHeaderTimeout: appConfig.Server.ReadHeaderTimeout,
+			ReadTimeout:       appConfig.Server.ReadTimeout,
+			WriteTimeout:      appConfig.Server.WriteTimeout,
+			IdleTimeout:       appConfig.Server.IdleTimeout,
+			ShutdownTimeout:   appConfig.Server.ShutdownTimeout,
+			MaxHeaderBytes:    appConfig.Server.MaxHeaderBytes,
+		},
+		handler,
+		logger.Named("http_server"),
+	)
+	if err != nil {
+		return fmt.Errorf("create HTTP server: %w", err)
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	workers.Add(3)
+	workers.Go(func() {
+		game.RunRelay(workerCtx, repository, hub, logging.ForGame(logger.Named("relay")))
 	})
+
+	go func() {
+		defer workers.Done()
+		hub.Run(workerCtx)
+	}()
+
+	go func() {
+		defer workers.Done()
+		realtimeProcessor.Run(workerCtx, commands)
+	}()
+
+	go func() {
+		defer workers.Done()
+		eventEngine.Run(workerCtx)
+	}()
+
+	serverErr := httpServer.Run(workerCtx)
+	cancelWorkers()
+
+	workersErr := waitForWorkers(
+		&workers,
+		appConfig.Server.ShutdownTimeout,
+	)
+
+	return errors.Join(serverErr, workersErr)
 }
 
-type gameLogger struct {
-	logger *zap.Logger
-}
+func buildHTTPHandler(
+	appConfig config.Config,
+	gameService *game.Service,
+	eventEngine *game.EventEngine,
+	hub *ws.Hub,
+	readiness api.ReadinessCheck,
+	logger *zap.Logger,
+) http.Handler {
+	mux := http.NewServeMux()
 
-func (l gameLogger) Info(message string) {
-	l.logger.Info(message)
-}
+	apiHandlers := api.NewHandlers(
+		gameService,
+		eventEngine,
+		hub,
+		logger.Named("api"),
+	)
+	apiHandlers.RegisterRoutes(mux)
 
-func (l gameLogger) Error(message string, err error) {
-	l.logger.Error(message,
-		logging.Error(err),
-		logging.ErrorLevelField(logging.ErrorLevelRecoverable),
+	healthHandler := api.NewHealthHandler(
+		readiness,
+		appConfig.HTTP.HealthCheckTimeout,
+	)
+	healthHandler.RegisterRoutes(mux)
+
+	mux.Handle(
+		"GET /ws",
+		ws.Handler(hub, ws.HandlerConfig{
+			AllowedOrigins: appConfig.WebSocket.AllowedOrigins,
+		}),
+	)
+
+	return middleware.Chain(
+		mux,
+		middleware.RequestID(),
+		middleware.RequestLogger(logger.Named("http")),
+		middleware.CORS(appConfig.HTTP.AllowedOrigins),
+		middleware.Recovery(logger.Named("http")),
 	)
 }
 
-func runGameEngine(
-	ctx context.Context,
-	engine *game.Engine,
-	state *game.State,
-	leaderboard game.Repository,
-	hub *ws.Hub,
-	events <-chan *ws.Message,
-	logger *zap.Logger,
-) {
-	logger.Info("game engine started")
-	saveTicker := time.NewTicker(10 * time.Second)
-	defer saveTicker.Stop()
-	cleanupTicker := time.NewTicker(5 * time.Minute)
-	defer cleanupTicker.Stop()
+func waitForWorkers(
+	workers *sync.WaitGroup,
+	timeout time.Duration,
+) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		workers.Wait()
+	}()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
-		case <-saveTicker.C:
-			if err := state.Save(ctx); err != nil {
-				logger.Error("periodic save failed",
-					logging.Error(err),
-					logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-				)
-			}
-
-		case <-cleanupTicker.C:
-			engine.CleanupStaleEntries(10 * time.Minute)
-
-		case msg := <-events:
-			handleEvent(ctx, msg, engine, leaderboard, hub, logger)
-		}
-	}
-}
-
-func handleEvent(ctx context.Context, msg *ws.Message, engine *game.Engine, leaderboard game.Repository, hub *ws.Hub, logger *zap.Logger) {
-	if msg.UserID == "" {
-		logger.Warn("message without user id",
-			logging.ErrorLevelField(logging.ErrorLevelExpected),
-			zap.String("message_type", string(msg.Type)),
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf(
+			"background workers did not stop within %s",
+			timeout,
 		)
-		return
 	}
-
-	switch msg.Type {
-	case ws.MessageClick:
-		result, err := engine.ProcessClick(ctx, msg.UserID, msg.Username)
-		if errors.Is(err, game.ErrRateLimited) {
-			return
-		}
-		if err != nil {
-			logger.Error("failed to process websocket click",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-				zap.String("user_id", msg.UserID),
-			)
-			return
-		}
-
-		entries, err := leaderboard.GetLeaderboard(ctx, 10)
-		if err != nil {
-			logger.Error("failed to get leaderboard",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-			)
-		}
-		snapshot, err := hub.Presence(ctx)
-		if err != nil {
-			logger.Error("failed to get presence snapshot",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-			)
-		}
-		presence := ws.NewPresencePayload(snapshot)
-
-		if err := hub.BroadcastJSON(ws.Message{
-			Type:   ws.MessageState,
-			UserID: msg.UserID,
-			Data: ws.StatePayload{
-				ClickCount:     result.NewCount,
-				UserClicks:     result.UserClicks,
-				ConnectedUsers: presence.ConnectedUsers,
-				Users:          presence.Users,
-				Leaderboard:    entries,
-				UserID:         msg.UserID,
-				Username:       msg.Username,
-			},
-		}); err != nil {
-			logger.Error("failed to broadcast state update",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-				zap.String("user_id", msg.UserID),
-			)
-		}
-
-		if result.TriggeredEvent != nil {
-			logger.Info("event triggered",
-				zap.String("event_message", result.TriggeredEvent.Message),
-				zap.String("user_id", msg.UserID),
-			)
-			if err := hub.BroadcastJSON(ws.Message{
-				Type: ws.MessageEvent,
-				Data: ws.EventPayload{
-					Code:    result.TriggeredEvent.Code,
-					Message: result.TriggeredEvent.Message,
-				},
-			}); err != nil {
-				logger.Error("failed to broadcast triggered event",
-					logging.Error(err),
-					logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-					zap.String("user_id", msg.UserID),
-				)
-			}
-		}
-
-	case ws.MessageEmote:
-		emote := emoteFromMessageData(msg.Data)
-		if emote == "" {
-			return
-		}
-
-		if err := hub.BroadcastJSON(ws.Message{
-			Type:   ws.MessageEmote,
-			UserID: msg.UserID,
-			Data: ws.EmotePayload{
-				UserID:   msg.UserID,
-				Username: msg.Username,
-				Emote:    emote,
-			},
-		}); err != nil {
-			logger.Error("failed to broadcast emote",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-				zap.String("user_id", msg.UserID),
-			)
-		}
-	}
-}
-
-func emoteFromMessageData(data any) string {
-	payload, ok := data.(map[string]any)
-	if !ok {
-		return ""
-	}
-
-	if emote, ok := payload["emote"].(string); ok {
-		return emote
-	}
-	if reaction, ok := payload["reaction"].(string); ok {
-		return reaction
-	}
-	if emoji, ok := payload["emoji"].(string); ok {
-		return emoji
-	}
-	return ""
-}
-
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }

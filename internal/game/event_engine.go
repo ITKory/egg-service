@@ -8,18 +8,30 @@ import (
 	"time"
 )
 
+const (
+	eventAttemptInterval = 30 * time.Second
+	eventStartChance     = 0.6
+)
+
 type ActiveEvent struct {
 	Definition EventDefinition
 	ExpiresAt  time.Time
 }
 
 type EventNotification struct {
-	Type            string
+	Transition      EventTransition
 	Code            EventCode
 	Name            string
 	Message         string
 	DurationSeconds float64
 }
+
+type EventTransition uint8
+
+const (
+	EventStarted EventTransition = iota + 1
+	EventEnded
+)
 
 type EventPublisher interface {
 	PublishEvent(EventNotification) error
@@ -36,10 +48,15 @@ func (noopLogger) Info(string)         {}
 func (noopLogger) Error(string, error) {}
 
 type EventEngine struct {
-	publisher   EventPublisher
-	logger      Logger
-	mu          sync.RWMutex
-	activeEvent *ActiveEvent
+	publisher EventPublisher
+	logger    Logger
+	random    func() float64
+
+	mu            sync.RWMutex
+	activeEvent   *ActiveEvent
+	previousCode  EventCode
+	missedAttempt bool
+	votes         voteBoard
 }
 
 func NewEventEngine(publisher EventPublisher, loggers ...Logger) *EventEngine {
@@ -51,14 +68,23 @@ func NewEventEngine(publisher EventPublisher, loggers ...Logger) *EventEngine {
 	return &EventEngine{
 		publisher: publisher,
 		logger:    logger,
+		random:    rand.New(rand.NewSource(time.Now().UnixNano())).Float64,
 	}
 }
 
 func (e *EventEngine) Run(ctx context.Context) {
 	e.logger.Info("event engine started")
 
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
+	attemptTicker := time.NewTicker(eventAttemptInterval)
+	defer attemptTicker.Stop()
+
+	var endTimer *time.Timer
+	var endEvent <-chan time.Time
+	defer func() {
+		if endTimer != nil {
+			endTimer.Stop()
+		}
+	}()
 
 	for {
 		select {
@@ -66,54 +92,71 @@ func (e *EventEngine) Run(ctx context.Context) {
 			e.logger.Info("event engine stopping")
 			return
 
-		case <-ticker.C:
-			e.tick()
+		case <-attemptTicker.C:
+			duration, started := e.tryStartEvent()
+			if !started {
+				continue
+			}
+
+			if endTimer == nil {
+				endTimer = time.NewTimer(duration)
+			} else {
+				if !endTimer.Stop() {
+					select {
+					case <-endTimer.C:
+					default:
+					}
+				}
+				endTimer.Reset(duration)
+			}
+			endEvent = endTimer.C
+
+		case <-endEvent:
+			e.endEvent()
+			endEvent = nil
 		}
 	}
 }
 
-func (e *EventEngine) tick() {
+func (e *EventEngine) tryStartEvent() (time.Duration, bool) {
 	e.mu.Lock()
 	if e.activeEvent != nil {
-		if time.Now().After(e.activeEvent.ExpiresAt) {
+		e.mu.Unlock()
+		return 0, false
+	}
+
+	def, voted := e.votedEventLocked()
+	if !voted {
+		// After a miss the next eligible tick always starts an event.
+		if !e.missedAttempt && e.random() >= eventStartChance {
+			e.missedAttempt = true
 			e.mu.Unlock()
-			e.endEvent()
-		} else {
-			e.mu.Unlock()
+			return 0, false
 		}
-		return
+		def = chooseEvent(e.previousCode, e.random())
 	}
-	e.mu.Unlock()
-
-	if rand.Float64() > 0.2 {
-		return
-	}
-
-	e.startRandomEvent()
-}
-
-func (e *EventEngine) startRandomEvent() {
-	idx := rand.Intn(len(EventRegistry))
-	def := EventRegistry[idx]
-
+	e.missedAttempt = false
 	expiresAt := time.Now().Add(def.Duration)
-
-	e.mu.Lock()
 	e.activeEvent = &ActiveEvent{
 		Definition: def,
 		ExpiresAt:  expiresAt,
 	}
+	e.votes = voteBoard{poll: e.votes.poll + 1, revision: e.votes.revision + 1}
+	reset := e.votesLocked()
 	e.mu.Unlock()
 
 	e.logger.Info(fmt.Sprintf("event started: %s (ends at %s)", def.Name, expiresAt.Format("15:04:05")))
 
 	e.publish(EventNotification{
-		Type:            "event_start",
+		Transition:      EventStarted,
 		Code:            def.Code,
 		Name:            def.Name,
 		Message:         def.Message,
 		DurationSeconds: def.Duration.Seconds(),
 	})
+
+	e.publishVotes(reset)
+	return def.Duration, true
 }
 
 func (e *EventEngine) endEvent() {
@@ -124,14 +167,15 @@ func (e *EventEngine) endEvent() {
 	}
 	name := e.activeEvent.Definition.Name
 	code := e.activeEvent.Definition.Code
+	e.previousCode = code
 	e.activeEvent = nil
 	e.mu.Unlock()
 
 	e.logger.Info(fmt.Sprintf("event ended: %s", name))
 
 	e.publish(EventNotification{
-		Type: "event_end",
-		Code: code,
+		Transition: EventEnded,
+		Code:       code,
 	})
 }
 
@@ -153,4 +197,29 @@ func (e *EventEngine) publish(notification EventNotification) {
 	if err := e.publisher.PublishEvent(notification); err != nil {
 		e.logger.Error("event publish failed", err)
 	}
+}
+
+func chooseEvent(previous EventCode, roll float64) EventDefinition {
+	totalWeight := 0.0
+	for _, event := range eventRegistry {
+		if event.Code != previous {
+			totalWeight += event.Weight
+		}
+	}
+
+	target := roll * totalWeight
+	var lastEligible EventDefinition
+	for _, event := range eventRegistry {
+		if event.Code == previous {
+			continue
+		}
+		if target < event.Weight {
+			return event
+		}
+		target -= event.Weight
+		lastEligible = event
+	}
+
+	// Floating-point rounding can leave a tiny remainder.
+	return lastEligible
 }

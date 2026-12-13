@@ -24,20 +24,22 @@ func setupTestRepository(t *testing.T) *GameRepository {
 		_ = rdb.Close()
 	})
 
-	return NewGameRepository(rdb)
+	return NewGameRepository(rdb, "")
 }
 
-func TestGameRepository_SaveAndLoadClicks(t *testing.T) {
+func TestGameRepository_RecordAndGetClicks(t *testing.T) {
 	repository := setupTestRepository(t)
 	ctx := context.Background()
 
-	if err := repository.SaveClicks(ctx, 42); err != nil {
-		t.Fatalf("SaveClicks failed: %v", err)
+	for i := 0; i < 42; i++ {
+		if _, err := repository.RecordClick(ctx, "user_1", "Alice"); err != nil {
+			t.Fatalf("RecordClick failed: %v", err)
+		}
 	}
 
-	loaded, err := repository.LoadClicks(ctx)
+	loaded, err := repository.GetClicks(ctx)
 	if err != nil {
-		t.Fatalf("LoadClicks failed: %v", err)
+		t.Fatalf("GetClicks failed: %v", err)
 	}
 
 	if loaded != 42 {
@@ -49,15 +51,9 @@ func TestGameRepository_Leaderboard(t *testing.T) {
 	repository := setupTestRepository(t)
 	ctx := context.Background()
 
-	if err := repository.UpdateLeaderboard(ctx, "user_1", "Alice", 10); err != nil {
-		t.Fatalf("UpdateLeaderboard user_1 failed: %v", err)
-	}
-	if err := repository.UpdateLeaderboard(ctx, "user_2", "Bob", 30); err != nil {
-		t.Fatalf("UpdateLeaderboard user_2 failed: %v", err)
-	}
-	if err := repository.UpdateLeaderboard(ctx, "user_3", "Carol", 20); err != nil {
-		t.Fatalf("UpdateLeaderboard user_3 failed: %v", err)
-	}
+	recordClicks(t, repository, ctx, "user_1", "Alice", 10)
+	recordClicks(t, repository, ctx, "user_2", "Bob", 30)
+	recordClicks(t, repository, ctx, "user_3", "Carol", 20)
 
 	entries, err := repository.GetLeaderboard(ctx, 2)
 	if err != nil {
@@ -75,23 +71,40 @@ func TestGameRepository_Leaderboard(t *testing.T) {
 	}
 }
 
-func TestGameRepository_IncrementUserClicks(t *testing.T) {
+func TestGameRepository_RecordClickUserCount(t *testing.T) {
 	repository := setupTestRepository(t)
 	ctx := context.Background()
 
-	clicks, err := repository.IncrementUserClicks(ctx, "user_1", "Alice", 1)
+	counters, err := repository.RecordClick(ctx, "user_1", "Alice")
 	if err != nil {
-		t.Fatalf("IncrementUserClicks failed: %v", err)
+		t.Fatalf("RecordClick failed: %v", err)
 	}
-	if clicks != 1 {
-		t.Fatalf("Expected first increment to return 1, got %d", clicks)
+	if counters.User != 1 {
+		t.Fatalf("Expected first increment to return 1, got %d", counters.User)
 	}
 
-	clicks, err = repository.IncrementUserClicks(ctx, "user_1", "Alice", 1)
+	counters, err = repository.RecordClick(ctx, "user_1", "Alice")
 	if err != nil {
-		t.Fatalf("IncrementUserClicks failed: %v", err)
+		t.Fatalf("RecordClick failed: %v", err)
 	}
-	if clicks != 2 {
-		t.Fatalf("Expected second increment to return 2, got %d", clicks)
+	if counters.User != 2 {
+		t.Fatalf("Expected second increment to return 2, got %d", counters.User)
+	}
+}
+
+func recordClicks(
+	t *testing.T,
+	repository *GameRepository,
+	ctx context.Context,
+	userID string,
+	username string,
+	count int,
+) {
+	t.Helper()
+
+	for i := 0; i < count; i++ {
+		if _, err := repository.RecordClick(ctx, userID, username); err != nil {
+			t.Fatalf("RecordClick %s failed: %v", userID, err)
+		}
 	}
 }

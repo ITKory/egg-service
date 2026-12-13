@@ -5,15 +5,15 @@ import (
 	"testing"
 )
 
-func TestOriginCheckerAllowsAllWhenAllowlistIsEmpty(t *testing.T) {
+func TestOriginCheckerRejectsCrossOriginWhenAllowlistIsEmpty(t *testing.T) {
 	check := originChecker(nil)
 	request := &http.Request{
 		Host:   "api.example.com",
 		Header: http.Header{"Origin": []string{"https://frontend.example.com"}},
 	}
 
-	if !check(request) {
-		t.Fatal("originChecker() rejected origin without configured allowlist")
+	if check(request) {
+		t.Fatal("originChecker() accepted cross-origin request without allowlist")
 	}
 }
 

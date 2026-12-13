@@ -1,16 +1,15 @@
 package ws
 
 import (
-	"chaos-egg/internal/logging"
-	"chaos-egg/internal/user"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"chaos-egg/internal/user"
+
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 )
@@ -30,78 +29,55 @@ func Handler(hub *Hub, config HandlerConfig) http.HandlerFunc {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			hub.logger.Warn("websocket upgrade failed",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelExpected),
+				zap.Error(err),
 				zap.String("remote_addr", r.RemoteAddr),
 			)
 			return
 		}
 
-		userID := generateUserID()
+		userID := "user_" + uuid.NewString()
 		username := user.GenerateName()
 
 		client := NewClient(hub, conn, userID, username)
 		registerCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		snapshot, err := hub.Register(registerCtx, client)
+		_, err = hub.Register(registerCtx, client)
 		if err != nil {
 			hub.logger.Error("websocket register failed",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
+				zap.Error(err),
 				zap.String("user_id", userID),
 				zap.String("username", username),
 			)
 			_ = conn.Close()
 			return
 		}
-		presence := NewPresencePayload(snapshot)
 
-		client.Send(Message{
-			Type: MessageWelcome,
-			Data: WelcomePayload{
-				UserID:         userID,
-				Username:       username,
-				ConnectedUsers: presence.ConnectedUsers,
-				Users:          presence.Users,
-			},
-		})
-
-		if err := hub.BroadcastJSON(Message{
-			Type: MessageUserConnected,
-			Data: UserPayload{
-				UserID:         userID,
-				Username:       username,
-				ConnectedUsers: presence.ConnectedUsers,
-				Users:          presence.Users,
-			},
-		}); err != nil {
-			hub.logger.Warn("websocket user connected broadcast failed",
-				logging.Error(err),
-				logging.ErrorLevelField(logging.ErrorLevelRecoverable),
-				zap.String("user_id", userID),
-			)
+		if !hub.StartClient(client) {
+			return
 		}
 
 		hub.logger.Info("websocket client connected",
 			zap.String("user_id", userID),
 			zap.String("username", username),
 		)
-
-		go client.ReadPump()
-		go client.WritePump()
 	}
 }
 
 func originChecker(allowedOrigins []string) func(*http.Request) bool {
 	allowed := make(map[string]struct{}, len(allowedOrigins))
+	allowAll := false
 	for _, origin := range allowedOrigins {
+		if strings.TrimSpace(origin) == "*" {
+			allowAll = true
+			continue
+		}
 		normalized := normalizeOrigin(origin)
 		if normalized != "" {
 			allowed[normalized] = struct{}{}
 		}
 	}
 
-	if len(allowed) == 0 {
+	if allowAll {
 		return func(*http.Request) bool {
 			return true
 		}
@@ -132,11 +108,20 @@ func normalizeOrigin(value string) string {
 	}
 
 	parsed, err := url.Parse(value)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") ||
+		parsed.Host == "" ||
+		parsed.User != nil ||
+		(parsed.Path != "" && parsed.Path != "/") ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
 		return ""
 	}
 
-	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+	return scheme + "://" + strings.ToLower(parsed.Host)
 }
 
 func sameHost(origin, host string) bool {
@@ -145,12 +130,4 @@ func sameHost(origin, host string) bool {
 		return false
 	}
 	return strings.EqualFold(parsed.Host, host)
-}
-
-func generateUserID() string {
-	raw := make([]byte, 3)
-	if _, err := rand.Read(raw); err != nil {
-		return "user_000000"
-	}
-	return "user_" + hex.EncodeToString(raw)
 }

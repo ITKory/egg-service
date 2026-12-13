@@ -1,33 +1,26 @@
-```
-# Compiled and build artifacts
-*.o
-*.obj
+# Build and test artifacts
+/bin/
+*.test
 *.out
-*.a
-*.so
-*.dll
-*.exe
-
-# Dependencies
-vendor/
-Godeps/
-
-# Logs and temp files
-*.log
-*.tmp
-*.swp
-
-# Editors
-.vscode/
-.idea/
-
-# Coverage
 coverage/
 htmlcov/
 .coverage
 
-# Environment
+# Go dependencies
+/vendor/
+/Godeps/
+
+# Local environment
 .env
 .env.local
 *.env.*
-```
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store

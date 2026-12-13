@@ -1,14 +1,6 @@
 package user
 
-import (
-	"fmt"
-	"math/rand"
-	"time"
-)
-
-func init() {
-	rand.Seed(time.Now().UnixNano())
-}
+import "math/rand/v2"
 
 var adjectives = []string{
 	"Грустный", "Токсичный", "Анонимный", "Синий", "Голодный",
@@ -19,8 +11,8 @@ var nouns = []string{
 }
 
 func GenerateName() string {
-	adj := adjectives[rand.Intn(len(adjectives))]
-	noun := nouns[rand.Intn(len(nouns))]
+	adj := adjectives[rand.IntN(len(adjectives))]
+	noun := nouns[rand.IntN(len(nouns))]
 
-	return fmt.Sprintf("%s %s", adj, noun)
+	return adj + " " + noun
 }

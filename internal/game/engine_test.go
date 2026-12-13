@@ -3,20 +3,64 @@ package game
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 )
 
-func TestEngine_ProcessClick_RateLimit(t *testing.T) {
-	state := NewState(nil)
-	engine := NewEngine(state, nil)
+type testRepository struct {
+	total      int64
+	userClicks map[string]int64
+}
+
+func newTestRepository() *testRepository {
+	return &testRepository{userClicks: make(map[string]int64)}
+}
+
+func (r *testRepository) RecordClick(
+	_ context.Context,
+	userID string,
+	_ string,
+) (ClickCounters, error) {
+	r.total++
+	r.userClicks[userID]++
+
+	return ClickCounters{
+		Total: r.total,
+		User:  r.userClicks[userID],
+	}, nil
+}
+
+func (r *testRepository) GetClicks(context.Context) (int64, error) {
+	return r.total, nil
+}
+
+func (r *testRepository) GetLeaderboard(
+	context.Context,
+	int,
+) ([]LeaderboardEntry, error) {
+	return nil, nil
+}
+
+func newTestService(t *testing.T) *Service {
+	t.Helper()
+
+	service, err := NewService(newTestRepository())
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	return service
+}
+
+func TestService_ProcessClick_RateLimit(t *testing.T) {
+	service := newTestService(t)
 	userID := "test_user"
 
-	result, err := engine.ProcessClick(context.Background(), userID, "Test User")
+	result, err := service.ProcessClick(context.Background(), userID, "Test User")
 	if err != nil || result == nil {
 		t.Fatal("First click should not be rate limited")
 	}
 
-	result, err = engine.ProcessClick(context.Background(), userID, "Test User")
+	result, err = service.ProcessClick(context.Background(), userID, "Test User")
 
 	if !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("Expected rate limit error, got %v", err)
@@ -26,7 +70,7 @@ func TestEngine_ProcessClick_RateLimit(t *testing.T) {
 	}
 }
 
-func TestEngine_ProcessClick_Evolution(t *testing.T) {
+func TestService_ProcessClick_Evolution(t *testing.T) {
 	tests := []struct {
 		name         string
 		clicksToMake int
@@ -54,13 +98,16 @@ func TestEngine_ProcessClick_Evolution(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			state := NewState(nil)
-			engine := NewEngine(state, nil)
+			service := newTestService(t)
 
 			var lastResult *ClickResult
 			for i := 1; i <= tt.clicksToMake; i++ {
-				userID := "user_" + string(rune(i))
-				result, err := engine.ProcessClick(context.Background(), userID, "Test User")
+				userID := "user_" + strconv.Itoa(i)
+				result, err := service.ProcessClick(
+					context.Background(),
+					userID,
+					"Test User",
+				)
 				if err != nil {
 					t.Fatalf("ProcessClick failed: %v", err)
 				}
